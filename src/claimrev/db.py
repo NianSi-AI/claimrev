@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     description TEXT NOT NULL DEFAULT '',
     current_revision INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'INVESTIGATING', 'HUMAN_DECISION_REQUIRED')),
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    shared_params_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -79,7 +81,11 @@ CREATE TABLE IF NOT EXISTS claims (
     bound_metrics_json TEXT NOT NULL,
     data_series_ids_json TEXT NOT NULL,
     depends_on_claims_json TEXT NOT NULL,
+    claim_role TEXT NOT NULL DEFAULT 'detail' CHECK (claim_role IN ('detail', 'summary')),
+    shared_params_json TEXT NOT NULL DEFAULT '[]',
+    invariants_json TEXT NOT NULL DEFAULT '[]',
     reopen_conditions TEXT,
+    falsification_criteria TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (task_id, claim_id, version)
 );
@@ -131,6 +137,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     idempotency_key TEXT,
     resolved_by TEXT,
     resolved_at TEXT,
+    approval_signature TEXT,
+    approval_key_id TEXT,
     stale_reason_json TEXT,
     created_at TEXT NOT NULL
 );
@@ -180,9 +188,27 @@ def init_db(db_path: Path) -> None:
     conn = open_connection(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
-        if "location" not in cols:
+        task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "policy_json" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}';")
+        if "shared_params_json" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN shared_params_json TEXT NOT NULL DEFAULT '{}';")
+        claim_cols = {r["name"] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
+        if "location" not in claim_cols:
             conn.execute("ALTER TABLE claims ADD COLUMN location TEXT NOT NULL DEFAULT '';")
+        if "falsification_criteria" not in claim_cols:
+            conn.execute("ALTER TABLE claims ADD COLUMN falsification_criteria TEXT;")
+        if "claim_role" not in claim_cols:
+            conn.execute("ALTER TABLE claims ADD COLUMN claim_role TEXT NOT NULL DEFAULT 'detail';")
+        if "shared_params_json" not in claim_cols:
+            conn.execute("ALTER TABLE claims ADD COLUMN shared_params_json TEXT NOT NULL DEFAULT '[]';")
+        if "invariants_json" not in claim_cols:
+            conn.execute("ALTER TABLE claims ADD COLUMN invariants_json TEXT NOT NULL DEFAULT '[]';")
+        dec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        if "approval_signature" not in dec_cols:
+            conn.execute("ALTER TABLE decisions ADD COLUMN approval_signature TEXT;")
+        if "approval_key_id" not in dec_cols:
+            conn.execute("ALTER TABLE decisions ADD COLUMN approval_key_id TEXT;")
     finally:
         conn.close()
 

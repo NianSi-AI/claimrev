@@ -128,6 +128,7 @@ def get_claim_links(conn: sqlite3.Connection, task_id: str, claim_id: str, versi
 
 
 def hydrate_claim_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
     return {
         "task_id": row["task_id"],
         "claim_id": row["claim_id"],
@@ -136,13 +137,17 @@ def hydrate_claim_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, A
         "status": row["status"],
         "action_taken": row["action_taken"],
         "location": row["location"],
+        "claim_role": row["claim_role"] if "claim_role" in keys and row["claim_role"] else "detail",
         "statement": row["statement"],
         "rationale": row["rationale"],
         "scope": json.loads(row["scope_json"]),
         "bound_metrics": json.loads(row["bound_metrics_json"]),
         "data_series_ids": json.loads(row["data_series_ids_json"]),
         "depends_on_claims": json.loads(row["depends_on_claims_json"]),
+        "shared_params": json.loads(row["shared_params_json"]) if "shared_params_json" in keys and row["shared_params_json"] else [],
+        "invariants": json.loads(row["invariants_json"]) if "invariants_json" in keys and row["invariants_json"] else [],
         "reopen_conditions": row["reopen_conditions"],
+        "falsification_criteria": row["falsification_criteria"] if "falsification_criteria" in keys else None,
         "links": get_claim_links(conn, row["task_id"], row["claim_id"], int(row["version"])),
         "created_at": row["created_at"],
     }

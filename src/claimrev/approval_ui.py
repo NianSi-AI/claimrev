@@ -355,6 +355,7 @@ def create_approval_server(
     host: str = "127.0.0.1",
     port: int = 0,
     token: str | None = None,
+    signing_private_key_pem: str | None = None,
 ) -> tuple[ThreadingHTTPServer, str, str]:
     """Create a local-only HTTP server serving the Human Decision Surface and published diff files.
 
@@ -465,6 +466,7 @@ def create_approval_server(
                     idempotency_key=str(idem) if idem else None,
                     resolved_by="human-web-ui",
                     auto_commit=True,
+                    signing_private_key_pem=signing_private_key_pem,
                 )
                 self._send_json(HTTPStatus.OK, res)
             except (DecisionConflictError, IdempotencyConflictError, StaleDataBatchError, StaleClaimVersionError) as exc:

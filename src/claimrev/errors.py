@@ -37,6 +37,30 @@ class MetricSemanticMismatchError(ClaimRevError):
     code = "ERR_METRIC_SEMANTIC_MISMATCH"
 
 
+class UngroundedDefenseError(ClaimRevError):
+    code = "ERR_UNGROUNDED_DEFENSE"
+
+
+class ObjectBoundaryViolationError(ClaimRevError):
+    code = "ERR_OBJECT_BOUNDARY_VIOLATION"
+
+
+class ApprovalSignatureError(ClaimRevError):
+    code = "ERR_INVALID_APPROVAL_SIGNATURE"
+
+
+class UnreviewedCoupledClaimsError(ClaimRevError):
+    code = "ERR_UNREVIEWED_COUPLED_CLAIMS"
+
+
+class IncompatibleComparisonError(ClaimRevError):
+    code = "ERR_INCOMPATIBLE_COMPARISON"
+
+
+class InvariantViolationError(ClaimRevError):
+    code = "ERR_INVARIANT_VIOLATION"
+
+
 class UnapprovedScopeShiftError(ClaimRevError):
     code = "ERR_UNAPPROVED_SCOPE_SHIFT"
 

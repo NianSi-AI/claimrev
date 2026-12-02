@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run full offline test suite
+        run: pytest -v
+
+      - name: Build sdist and wheel and verify packaged example data
+        run: |
+          python -m build
+          twine check dist/*
+          python - <<'EOF'
+          import zipfile, glob
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "claimrev/examples/lrd_width/data/regression_inputs.json" in names
+          assert "claimrev/examples/alfred_payems/data/payems_vintage_2025-08-01.csv" in names
+          print("Wheel verification passed:", wheels[0])
+          EOF

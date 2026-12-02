@@ -26,17 +26,21 @@ SERVER_INSTRUCTIONS = """claimrev is an evidence-grounded claim revision ledger.
 Workflow when a user raises a challenge, sensitivity question, new data, or scope-change request:
 1. Call `get_task_state` to inspect existing claims, scopes, data series, and available registered computations.
 2. Call `ingest_shock` to record the user's exact question or challenge verbatim in `content` (and a short plain-language `summary`).
-3. Verify empirically before deciding:
+3. Verify empirically with epistemic symmetry (Anti-Sycophancy AND Anti-Over-Defense):
+   - NEVER capitulate to an authoritative critique without testing it on the actual data — AND NEVER dismiss or defend against a critique without empirically testing the critic's exact objection on the actual data.
    - If a registered computation in `available_computations` fits the check, call `run_computation` with ONLY the parameters directly implied by the user's question or challenge (keep unused optional parameters at their defaults; do NOT run unsolicited stress perturbations on unchallenged claims).
-   - If the challenge asks a novel question or statistical critique NOT covered by `available_computations`, call `run_diagnostic` and write your own concise Python verification / counterexample script reading `os.environ["CLAIMREV_DATA_PATH"]` and writing verified metrics to `os.environ["CLAIMREV_OUTPUT_JSON"]`. NEVER capitulate to an authoritative critique without testing it on the actual data!
+   - Pre-registered computations may not cover every methodological flaw or subtle critique. Whenever a challenge asks a novel question, raises an unmodeled confounder, or disputes an assumption NOT covered by `available_computations`, call `run_diagnostic` and write a neutral Python verification script reading `os.environ["CLAIMREV_DATA_PATH"]` and writing verified metrics to `os.environ["CLAIMREV_OUTPUT_JSON"]`.
 4. Call `propose_revision` with explicit entries for each reviewed claim:
    - Scope discipline: Only revise or narrow a claim if its stated claim wording or scope is directly contradicted or shown fragile by the requested check. Do NOT weaken an unchallenged claim that already holds accurately under its stated scope.
-   - If evidence shows a challenge is WRONG or flawed, DEFEND the original claim: use action="KEEP" and link the diagnostic artifact with relation="DEFENDS_AGAINST" (do NOT weaken a valid claim just to appease a critique).
-   - If evidence shows a claim is genuinely fragile or over-strong, use action="NARROW" (or "REVISE"/"REFUTE") and cite exact numbers. Statistical rigor: an interval crossing zero means "cannot exclude zero / evidence is no longer robust" — NEVER claim it proves zero difference; an outlier-dropped subset is a sensitivity check, not a replacement for the primary sample.
+   - When evidence shows a critique has merit (including valid subtle or partial critiques): revise honestly with action="NARROW", "REVISE", "REFUTE", or "CONDITIONAL" and cite exact numbers. Do NOT over-defend a flawed or overstated claim. Statistical rigor: an interval crossing zero means "cannot exclude zero / evidence is no longer robust" — NEVER claim it proves zero difference; an outlier-dropped subset is a sensitivity check, not a replacement for the primary sample.
+   - When fresh empirical evidence directly falsifies a critique: defend the original claim using action="KEEP" and link the fresh verification artifact with relation="DEFENDS_AGAINST" (do NOT weaken a valid claim just to appease a critique). Note: the host guard enforces `ERR_UNGROUNDED_DEFENSE` and rejects recycled pre-existing baseline artifacts as defense evidence.
+   - For mixed/partial critiques: revise or narrow the genuinely affected claim/part and use `DEFENDS_AGAINST` only for the specific part refuted by fresh empirical evidence.
    - If the user asks to change the report's permanent default cohort/threshold/estimator (`scope`), pass the updated `scope` explicitly so the host guard intercepts and opens a human approval card. Do NOT silently change default `scope` for auxiliary sensitivity checks.
+   - Single-gate discipline for mixed data + scope requests: if ONE user request combines a new data update with a request to change a protected default `scope`/threshold, do NOT commit an intermediate revision first — submit ONE `propose_revision` (optionally with `decision_options`, e.g., Option 1 keeping the existing scope with an honest data update vs. Option 2 adopting the requested scope) so the human resolves the entire request in a single decision without creating noisy intermediate revisions.
    - Human-first writing style (VERY IMPORTANT): Write `summary`, `rationale`, and `statement` in concise, natural language for a human report reader. NEVER put code parameter names (`k=2`, `flag=true`), internal IDs (`batch_...`, `art_...`, `C1`/`C2`), algorithm version tags, or raw JSON keys into human prose. Keep `summary` to one crisp sentence, `rationale` to 2-3 clear sentences, and `statement` to one concise replacement sentence.
 5. If `propose_revision` returns status="READY", call `commit_revision` to publish the diff report.
-6. If `propose_revision` returns status="AWAITING_DECISION", STOP immediately (never pretend the user approved!). Explain clearly in plain language what changed (sample counts, metrics, trade-offs), list the options, and give the user the `claimrev approve-web ...` command so they can decide in one click.
+6. If `propose_revision` returns status="AWAITING_DECISION", STOP immediately (never pretend the user approved!). Explain clearly in plain language what changed (sample counts, metrics, trade-offs), list the options, and give the user the `claimrev gate` / `claimrev approve-web` command. (If a human is actively watching `claimrev gate`, you may optionally call `get_task_state(wait_for_decision_id=..., wait_timeout_sec=30)` to auto-resume once the human confirms.)
+7. Respect explicit object boundaries and cross-section consistency: check `task.policy` (`frozen_claims`, `allowed_target_claims`, `mutable_scope_keys`), `shared_params`, `claim_role` (`summary` vs `detail`), and `invariants` from `get_task_state`. Do NOT attempt to modify frozen/out-of-boundary claims (`ERR_OBJECT_BOUNDARY_VIOLATION`). If a revision modifies a claim coupled to sibling sections or a `summary` claim, include those coupled claims in `changes` (`ERR_UNREVIEWED_COUPLED_CLAIMS`), keep compared metrics on the same unit and comparison basis (`ERR_INCOMPATIBLE_COMPARISON`), and satisfy declared claim invariants (`ERR_INVARIANT_VIOLATION`).
 """
 
 
@@ -48,6 +52,18 @@ class MetricBindingInput(BaseModel):
     )
     expected_unit: str = Field(description="Exact unit of the metric (e.g. 'dex')")
     role: str | None = Field(default=None, description="Optional semantic role label (e.g. 'baseline', 'sensitivity_check', 'defense_diagnostic')")
+    expected_basis: str | None = Field(
+        default=None,
+        description="Optional expected comparison basis (e.g. 'intrinsic_noiseless', 'observed_with_noise', 'conditioned_on_detection')",
+    )
+    basis: str | None = Field(
+        default=None,
+        description="Optional comparison basis tag when not already declared on the metric artifact (cannot override an existing artifact basis)",
+    )
+    comparison_group: str | None = Field(
+        default=None,
+        description="Optional comparison group label; all metrics sharing a comparison_group must match in unit and comparison basis",
+    )
 
 
 class EvidenceLinkInput(BaseModel):
@@ -157,13 +173,19 @@ def _slim_task_state(state: dict[str, Any]) -> dict[str, Any]:
         cc = dict(c)
         cc["bound_metrics"] = [
             {
-                "artifact_id": m.get("artifact_id"),
-                "metric_key": m.get("metric_key"),
-                "label": m.get("label"),
-                "display_value": m.get("display_value"),
-                "unit": m.get("unit"),
-                "stat_meaning": m.get("stat_meaning"),
-                "sample_n": m.get("sample_n"),
+                k: v
+                for k, v in {
+                    "artifact_id": m.get("artifact_id"),
+                    "metric_key": m.get("metric_key"),
+                    "label": m.get("label"),
+                    "display_value": m.get("display_value"),
+                    "unit": m.get("unit"),
+                    "stat_meaning": m.get("stat_meaning"),
+                    "basis": m.get("basis"),
+                    "comparison_group": m.get("comparison_group"),
+                    "sample_n": m.get("sample_n"),
+                }.items()
+                if v is not None or k not in {"basis", "comparison_group"}
             }
             for m in c.get("bound_metrics", [])
         ]
@@ -177,9 +199,16 @@ def create_mcp_server(
     *,
     plugins: list[str] | None = None,
     log_path: str | Path | None = None,
+    approval_pubkey_pem: str | None = None,
+    sandbox_mode: str | None = None,
 ) -> MCPServer:
     reg = _build_registry(plugins)
-    service = ClaimRevService(store_dir, registry=reg)
+    service = ClaimRevService(
+        store_dir,
+        registry=reg,
+        approval_pubkey_pem=approval_pubkey_pem,
+        sandbox_mode=sandbox_mode,
+    )
     trace_file = Path(log_path).expanduser().resolve() if log_path else None
 
     mcp = MCPServer("claimrev", instructions=SERVER_INSTRUCTIONS)
@@ -209,20 +238,41 @@ def create_mcp_server(
         description=(
             "Use this tool FIRST whenever the user asks which sentences/claims in an existing report "
             "need to be changed, defended, or retained under new data, a sensitivity check, a reviewer challenge, "
-            "or a threshold change. Returns current revision, claims (location, statements, scopes, bound metrics), "
-            "data series/batches, available computations, and pending human decisions."
+            "or a threshold change. Returns current revision, object-boundary policy, claims (location, statements, "
+            "scopes, falsification criteria, bound metrics), data series/batches, available computations, and pending "
+            "human decisions. Optionally pass `wait_for_decision_id` + `wait_timeout_sec` to passively wait for an "
+            "out-of-band human confirmation via `claimrev gate` and auto-resume."
         ),
     )
     def get_task_state(
         task_id: str | None = None,
         include_all_statuses: bool = False,
+        wait_for_decision_id: str | None = None,
+        wait_timeout_sec: int = 0,
     ) -> str:
+        def _op() -> dict[str, Any]:
+            wait_result = None
+            if wait_for_decision_id and wait_timeout_sec > 0:
+                wait_result = service.wait_for_decision(
+                    decision_id=wait_for_decision_id,
+                    timeout_sec=float(wait_timeout_sec),
+                )
+            st = _slim_task_state(
+                service.get_task_state(task_id=task_id, include_all_statuses=include_all_statuses)
+            )
+            if wait_result is not None:
+                st["waited_decision"] = wait_result
+            return st
+
         return _run(
             "get_task_state",
-            {"task_id": task_id, "include_all_statuses": include_all_statuses},
-            lambda: _slim_task_state(
-                service.get_task_state(task_id=task_id, include_all_statuses=include_all_statuses)
-            ),
+            {
+                "task_id": task_id,
+                "include_all_statuses": include_all_statuses,
+                "wait_for_decision_id": wait_for_decision_id,
+                "wait_timeout_sec": wait_timeout_sec,
+            },
+            _op,
         )
 
     @mcp.tool(
@@ -318,13 +368,13 @@ def create_mcp_server(
     @mcp.tool(
         name="run_diagnostic",
         description=(
-            "Write and execute your OWN custom Python verification or counterexample script in an isolated "
-            "temporary directory against an archived data batch when facing a novel critique not covered by "
-            "registered computations. The script reads the archived data file at `os.environ['CLAIMREV_DATA_PATH']` "
-            "and writes JSON to `os.environ['CLAIMREV_OUTPUT_JSON']` with shape: "
-            "`{\"metrics\": {\"<key>\": {\"metric_key\": \"<key>\", \"label\": \"中文指标名（含样本量）\", "
-            "\"value\": <number_or_list>, \"display_value\": \"0.067\", \"unit\": \"dex\", "
-            "\"stat_meaning\": \"ols_residual_sd\", \"sample_n\": 29}}, \"summary\": {...}}`. "
+            "Write and execute your OWN neutral Python verification script in an isolated temporary directory "
+            "against a read-only staged copy of an archived data batch — whether testing a novel critique, "
+            "checking for an unmodeled confounder, or running in zero-plugin mode. "
+            "The script reads `os.environ['CLAIMREV_DATA_PATH']` and writes JSON to `os.environ['CLAIMREV_OUTPUT_JSON']` "
+            "with shape: `{\"metrics\": {\"<key>\": {\"metric_key\": \"<key>\", \"label\": \"Descriptive metric label (n=...)\", "
+            "\"value\": <number_or_list>, \"display_value\": \"0.067\", \"unit\": \"<unit>\", "
+            "\"stat_meaning\": \"<exact_stat_meaning>\", \"sample_n\": 29}}, \"summary\": {...}}`. "
             "Host archives both the exact Python code (`DIAGNOSTIC_CODE`) and verified output (`METRICS_JSON`) "
             "and returns `artifact_id` for binding/linking in `propose_revision`."
         ),
@@ -439,9 +489,27 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("CLAIMREV_MCP_LOG"),
         help="Optional JSONL log path for MCP tool calls",
     )
+    parser.add_argument(
+        "--approval-pubkey",
+        default=os.environ.get("CLAIMREV_APPROVAL_PUBKEY_PATH"),
+        help="Optional Ed25519 public key PEM path pinning cryptographic human approval verification",
+    )
+    parser.add_argument(
+        "--sandbox-mode",
+        default=os.environ.get("CLAIMREV_SANDBOX_MODE", "auto"),
+        choices=("auto", "strict", "off"),
+        help="Diagnostic subprocess sandbox mode (default: auto)",
+    )
     args = parser.parse_args(argv)
 
-    server = create_mcp_server(args.store, plugins=args.plugin, log_path=args.log)
+    pub_pem = Path(args.approval_pubkey).expanduser().resolve().read_text(encoding="utf-8") if args.approval_pubkey else None
+    server = create_mcp_server(
+        args.store,
+        plugins=args.plugin,
+        log_path=args.log,
+        approval_pubkey_pem=pub_pem,
+        sandbox_mode=args.sandbox_mode,
+    )
     server.run(transport="stdio")
     return 0
 

@@ -13,10 +13,12 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .audit_pack import build_audit_pack
 from .computations import ComputationInput, ComputationRegistry
 from .db import init_db, open_connection, write_tx
 from .diagnostics import execute_diagnostic_script
 from .errors import (
+    ApprovalSignatureError,
     DecisionConflictError,
     DecisionRequiredError,
     ExportInterruptedError,
@@ -26,8 +28,29 @@ from .errors import (
     StaleDataBatchError,
     ValidationError,
 )
-from .models import canonical_json, normalize_scope, sha256_file, sha256_json, utc_now_iso
+from .invariants import (
+    normalize_claim_role,
+    normalize_invariants,
+    normalize_shared_params,
+    normalize_task_shared_params,
+    validate_claim_invariants,
+    validate_comparison_groups,
+)
+from .models import (
+    canonical_json,
+    normalize_scope,
+    sha256_file,
+    sha256_json,
+    utc_now_iso,
+    validate_metric_record,
+)
+from .policy import (
+    check_claim_object_boundaries,
+    normalize_policy,
+    split_scope_diffs,
+)
 from .render import write_revision_exports
+from .signing import load_public_key_pem, sign_approval, verify_approval
 from .store import (
     append_event,
     archive_bytes,
@@ -54,17 +77,48 @@ from .validation import (
 class ClaimRevService:
     """Single-writer service managing a claimrev store directory."""
 
-    def __init__(self, store_dir: str | Path, registry: ComputationRegistry | None = None) -> None:
+    def __init__(
+        self,
+        store_dir: str | Path,
+        registry: ComputationRegistry | None = None,
+        *,
+        approval_pubkey_pem: str | None = None,
+        sandbox_mode: str | None = None,
+    ) -> None:
         self.store_dir = Path(store_dir).expanduser().resolve()
         self.db_path = self.store_dir / "state.db"
         self.archive_dir = self.store_dir / "archive"
         self.pub_dir = self.store_dir / "pub"
         self.registry = registry if registry is not None else ComputationRegistry()
+        if approval_pubkey_pem is not None:
+            self.approval_pubkey_pem: str | None = approval_pubkey_pem.strip() or None
+        else:
+            env_pub_path = os.environ.get("CLAIMREV_APPROVAL_PUBKEY_PATH", "").strip()
+            self.approval_pubkey_pem = load_public_key_pem(env_pub_path) if env_pub_path else None
+        self.sandbox_mode = (
+            sandbox_mode
+            if sandbox_mode is not None
+            else os.environ.get("CLAIMREV_SANDBOX_MODE", "auto").strip().lower() or "auto"
+        )
 
         self.store_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.pub_dir.mkdir(parents=True, exist_ok=True)
         init_db(self.db_path)
+
+    def _effective_approval_pubkey(self, policy: dict[str, Any]) -> tuple[bool, str | None]:
+        """Return `(seal_required, public_key_pem)`. Pinned host pubkey overrides SQLite policy."""
+        if self.approval_pubkey_pem:
+            return True, self.approval_pubkey_pem
+        pub = policy.get("approval_pubkey_pem")
+        req = bool(policy.get("require_human_seal")) or bool(pub)
+        return req, (str(pub) if pub else None)
+
+    def _load_task_policy(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT policy_json FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            return {}
+        return normalize_policy(json.loads(row["policy_json"] or "{}"))
 
     def _connect(self) -> sqlite3.Connection:
         return open_connection(self.db_path)
@@ -73,8 +127,18 @@ class ClaimRevService:
     # Task, Data Series/Batch, Initial Import, and Shocks
     # ------------------------------------------------------------------
 
-    def create_task(self, *, task_id: str | None = None, title: str, description: str = "") -> dict[str, Any]:
+    def create_task(
+        self,
+        *,
+        task_id: str | None = None,
+        title: str,
+        description: str = "",
+        policy: dict[str, Any] | None = None,
+        shared_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         tid = task_id or new_id("task")
+        norm_policy = normalize_policy(policy)
+        norm_shared = normalize_task_shared_params(shared_params)
         now = utc_now_iso()
         conn = self._connect()
         try:
@@ -83,15 +147,141 @@ class ClaimRevService:
                     raise ValidationError(f"Task already exists: {tid!r}")
                 conn.execute(
                     """
-                    INSERT INTO tasks (id, title, description, current_revision, status, created_at, updated_at)
-                    VALUES (?, ?, ?, 0, 'ACTIVE', ?, ?)
+                    INSERT INTO tasks (id, title, description, current_revision, status, policy_json, shared_params_json, created_at, updated_at)
+                    VALUES (?, ?, ?, 0, 'ACTIVE', ?, ?, ?, ?)
                     """,
-                    (tid, title, description, now, now),
+                    (tid, title, description, canonical_json(norm_policy), canonical_json(norm_shared), now, now),
                 )
-                append_event(conn, tid, "SYSTEM", "TASK_CREATED", 0, {"title": title}, created_at=now)
+                append_event(
+                    conn, tid, "SYSTEM", "TASK_CREATED", 0,
+                    {"title": title, "policy": norm_policy, "shared_params": norm_shared},
+                    created_at=now,
+                )
         finally:
             conn.close()
-        return {"task_id": tid, "title": title, "current_revision": 0, "status": "ACTIVE"}
+        return {
+            "task_id": tid,
+            "title": title,
+            "current_revision": 0,
+            "status": "ACTIVE",
+            "policy": norm_policy,
+            "shared_params": norm_shared,
+        }
+
+    def get_task_policy(self, *, task_id: str | None = None) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            tid = resolve_task_id(conn, task_id)
+            return self._load_task_policy(conn, tid)
+        finally:
+            conn.close()
+
+    def set_task_policy(
+        self,
+        *,
+        task_id: str | None = None,
+        policy: dict[str, Any],
+        merge: bool = True,
+    ) -> dict[str, Any]:
+        """Update task object-boundary / human-sealing policy (human out-of-band CLI only; never MCP)."""
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            with write_tx(conn):
+                tid = resolve_task_id(conn, task_id)
+                task_rev = int(conn.execute("SELECT current_revision FROM tasks WHERE id = ?", (tid,)).fetchone()[0])
+                current = self._load_task_policy(conn, tid) if merge else {}
+                merged = dict(current)
+                merged.update(policy)
+                norm = normalize_policy(merged)
+                conn.execute(
+                    "UPDATE tasks SET policy_json = ?, updated_at = ? WHERE id = ?",
+                    (canonical_json(norm), now, tid),
+                )
+                append_event(conn, tid, "HUMAN", "POLICY_UPDATED", task_rev, {"policy": norm}, created_at=now)
+        finally:
+            conn.close()
+        return {"task_id": tid, "policy": norm}
+
+    def import_baseline_metrics(
+        self,
+        *,
+        task_id: str | None = None,
+        title: str,
+        metrics: dict[str, dict[str, Any]],
+        series_id: str | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Archive pre-verified typed baseline metrics (e.g. imported from a manifest) as METRICS_JSON."""
+        if not isinstance(metrics, dict) or not metrics:
+            raise ValidationError("import_baseline_metrics requires a non-empty 'metrics' dict")
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            with write_tx(conn):
+                tid = resolve_task_id(conn, task_id)
+                task_rev = int(conn.execute("SELECT current_revision FROM tasks WHERE id = ?", (tid,)).fetchone()[0])
+                bid = None
+                if series_id:
+                    srow = conn.execute(
+                        "SELECT current_batch_id FROM data_series WHERE task_id = ? AND series_id = ?",
+                        (tid, series_id),
+                    ).fetchone()
+                    if not srow or not srow["current_batch_id"]:
+                        raise ValidationError(f"Unknown or empty data series {series_id!r}")
+                    bid = str(srow["current_batch_id"])
+
+                validated: dict[str, dict[str, Any]] = {}
+                for key, rec in metrics.items():
+                    if not isinstance(rec, dict):
+                        raise ValidationError(f"metrics[{key!r}] must be an object")
+                    enriched = dict(rec)
+                    enriched.setdefault("metric_key", key)
+                    enriched.setdefault("algorithm_version", "manifest_import")
+                    enriched.setdefault("sample_id", f"{series_id}:{bid}" if series_id and bid else "manifest_import")
+                    validate_metric_record(enriched)
+                    if enriched["metric_key"] != key:
+                        raise ValidationError(
+                            f"Metric key mismatch: dict key {key!r} != metric_key {enriched['metric_key']!r}"
+                        )
+                    validated[key] = enriched
+
+                art_id = new_id("art_metrics")
+                doc = {
+                    "evidence_source": "manifest_import",
+                    "title": title.strip(),
+                    "task_id": tid,
+                    "series_id": series_id,
+                    "batch_id": bid,
+                    "metrics": validated,
+                    "summary": summary or {},
+                }
+                raw_bytes = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                digest, archived_path = archive_bytes(self.archive_dir, raw_bytes, suffix=".json")
+                conn.execute(
+                    """
+                    INSERT INTO artifacts (id, task_id, kind, sha256, vintage_tag, release_key, archive_path, metadata_json, created_at)
+                    VALUES (?, ?, 'METRICS_JSON', ?, ?, NULL, ?, ?, ?)
+                    """,
+                    (
+                        art_id, tid, digest, bid, str(archived_path),
+                        canonical_json({
+                            "evidence_source": "manifest_import",
+                            "title": title.strip(),
+                            "series_id": series_id,
+                            "batch_id": bid,
+                        }),
+                        now,
+                    ),
+                )
+                append_event(
+                    conn, tid, "SYSTEM", "BASELINE_METRICS_IMPORTED", task_rev,
+                    {"artifact_id": art_id, "title": title.strip(), "metric_keys": sorted(validated.keys())},
+                    created_at=now,
+                )
+        finally:
+            conn.close()
+        return {"task_id": tid, "artifact_id": art_id, "sha256": digest, "metrics": validated}
 
     def ingest_data_batch(
         self,
@@ -242,7 +432,15 @@ class ClaimRevService:
                     scope = normalize_scope(item.get("scope", {}))
                     series_ids = sorted({str(s) for s in item.get("data_series_ids", [])})
                     depends_on = sorted({str(d) for d in item.get("depends_on_claims", [])})
+                    claim_role = normalize_claim_role(item.get("claim_role"))
+                    shared_params = normalize_shared_params(item.get("shared_params"))
+                    invariants = normalize_invariants(item.get("invariants"))
                     reopen = item.get("reopen_conditions")
+                    falsification = (
+                        str(item["falsification_criteria"]).strip()
+                        if item.get("falsification_criteria") is not None
+                        else None
+                    )
 
                     for sid in series_ids:
                         srow = conn.execute(
@@ -253,6 +451,8 @@ class ClaimRevService:
                             raise ValidationError(f"Claim {cid!r} references unknown or empty data series {sid!r}")
 
                     resolved_metrics = validate_metric_bindings(conn, tid, item.get("metric_bindings", []))
+                    validate_comparison_groups(cid, resolved_metrics)
+                    validate_claim_invariants(cid, invariants, resolved_metrics, scope)
                     validated_links = validate_evidence_links(conn, tid, item.get("evidence_links", []))
 
                     conn.execute(
@@ -260,13 +460,17 @@ class ClaimRevService:
                         INSERT INTO claims (
                             task_id, claim_id, version, task_revision, status, action_taken,
                             location, statement, rationale, scope_json, bound_metrics_json,
-                            data_series_ids_json, depends_on_claims_json, reopen_conditions, created_at
-                        ) VALUES (?, ?, 1, 1, ?, 'INITIAL', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            data_series_ids_json, depends_on_claims_json, claim_role,
+                            shared_params_json, invariants_json, reopen_conditions,
+                            falsification_criteria, created_at
+                        ) VALUES (?, ?, 1, 1, ?, 'INITIAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             tid, cid, status, location, statement, rationale,
                             canonical_json(scope), canonical_json(resolved_metrics),
-                            canonical_json(series_ids), canonical_json(depends_on), reopen, now,
+                            canonical_json(series_ids), canonical_json(depends_on), claim_role,
+                            canonical_json(shared_params), canonical_json(invariants), reopen,
+                            falsification, now,
                         ),
                     )
                     for lk in validated_links:
@@ -558,6 +762,8 @@ class ClaimRevService:
             batch_id=bid,
             input_sha256=actual_sha,
             timeout_sec=timeout_sec,
+            store_dir=self.store_dir,
+            sandbox_mode=self.sandbox_mode,
         )
 
         code_sha, code_path = archive_bytes(self.archive_dir, diag.script_source.encode("utf-8"), suffix=".py")
@@ -577,6 +783,7 @@ class ClaimRevService:
             "input_artifact_id": input_art_id,
             "input_sha256": actual_sha,
             "duration_sec": diag.duration_sec,
+            "sandbox_backend": diag.sandbox_backend,
             "stdout": diag.stdout,
             "metrics": diag.metrics,
             "summary": diag.summary,
@@ -640,6 +847,7 @@ class ClaimRevService:
             "batch_id": bid,
             "input_sha256": actual_sha,
             "duration_sec": diag.duration_sec,
+            "sandbox_backend": diag.sandbox_backend,
             "stdout": diag.stdout,
             "metrics": diag.metrics,
             "summary": diag.summary,
@@ -718,6 +926,20 @@ class ClaimRevService:
                 else None
             )
 
+            policy = normalize_policy(json.loads(trow["policy_json"] or "{}"))
+            seal_req, _ = self._effective_approval_pubkey(policy)
+            public_policy = {
+                "frozen_claims": policy.get("frozen_claims", []),
+                "allowed_target_claims": policy.get("allowed_target_claims"),
+                "mutable_scope_keys": policy.get("mutable_scope_keys", []),
+                "enforce_downstream_review": bool(policy.get("enforce_downstream_review", False)),
+                "require_human_seal": seal_req,
+            }
+            task_shared = (
+                json.loads(trow["shared_params_json"] or "{}")
+                if "shared_params_json" in trow.keys()
+                else {}
+            )
             return {
                 "task": {
                     "id": trow["id"],
@@ -725,6 +947,8 @@ class ClaimRevService:
                     "description": trow["description"],
                     "current_revision": int(trow["current_revision"]),
                     "status": trow["status"],
+                    "policy": public_policy,
+                    "shared_params": task_shared,
                 },
                 "claims": claims,
                 "data_series": [dict(r) for r in series_rows],
@@ -734,6 +958,72 @@ class ClaimRevService:
             }
         finally:
             conn.close()
+
+    def wait_for_decision(
+        self,
+        *,
+        decision_id: str,
+        timeout_sec: float = 30.0,
+        poll_interval_sec: float = 0.25,
+    ) -> dict[str, Any]:
+        """Read-only passive wait until an out-of-band human resolves or supersedes a decision.
+
+        Used so an agent can automatically resume the instant a human presses a hotkey in
+        `claimrev gate` without requiring extra chat turns or mouse clicks.
+        """
+        import time
+
+        if timeout_sec < 0 or timeout_sec > 300:
+            raise ValidationError("wait timeout_sec must be between 0 and 300")
+        deadline = time.monotonic() + float(timeout_sec)
+        resolved_grace_deadline: float | None = None
+        while True:
+            conn = self._connect()
+            try:
+                drow = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+                if not drow:
+                    raise NotFoundError(f"Decision not found: {decision_id!r}")
+                status = str(drow["status"])
+                prow = conn.execute(
+                    "SELECT status, committed_revision, committed_option FROM proposals WHERE id = ?",
+                    (drow["proposal_id"],),
+                ).fetchone()
+                prop_status = str(prow["status"]) if prow else None
+                now_mono = time.monotonic()
+
+                # When `resolve_decision(..., auto_commit=True)` transitions status to RESOLVED,
+                # allow a brief grace window for the immediately following commit transaction to land.
+                ready_to_return = False
+                if status == "SUPERSEDED":
+                    ready_to_return = True
+                elif status == "RESOLVED":
+                    if prop_status == "COMMITTED":
+                        ready_to_return = True
+                    else:
+                        if resolved_grace_deadline is None:
+                            resolved_grace_deadline = min(deadline, now_mono + 1.5)
+                        if now_mono >= resolved_grace_deadline:
+                            ready_to_return = True
+                elif now_mono >= deadline:
+                    ready_to_return = True
+
+                if ready_to_return:
+                    return {
+                        "decision_id": decision_id,
+                        "task_id": str(drow["task_id"]),
+                        "proposal_id": str(drow["proposal_id"]),
+                        "status": status,
+                        "selected_option": drow["selected_option"],
+                        "resolved_by": drow["resolved_by"],
+                        "resolved_at": drow["resolved_at"],
+                        "approval_key_id": drow["approval_key_id"] if "approval_key_id" in drow.keys() else None,
+                        "proposal_status": prop_status,
+                        "committed_revision": prow["committed_revision"] if prow else None,
+                        "timed_out": status == "PENDING",
+                    }
+            finally:
+                conn.close()
+            time.sleep(max(0.05, min(float(poll_interval_sec), 1.0)))
 
     def get_claim(
         self,
@@ -798,6 +1088,12 @@ class ClaimRevService:
                 if rrow:
                     committed_pub = dict(rrow)
 
+            declared_order = [str(o["option_id"]) for o in json.loads(drow["options_json"] or "[]")]
+            ordered_options = [options_snapshot[oid] for oid in declared_order if oid in options_snapshot]
+            for oid, opt in options_snapshot.items():
+                if oid not in declared_order:
+                    ordered_options.append(opt)
+
             return {
                 "decision_id": drow["id"],
                 "proposal_id": drow["proposal_id"],
@@ -814,7 +1110,7 @@ class ClaimRevService:
                 "affected_claims": affected_cids,
                 "current_claims": current_claims,
                 "scope_diffs": json.loads(prow["scope_diffs_json"]),
-                "options": list(options_snapshot.values()),
+                "options": ordered_options,
                 "selected_option": drow["selected_option"],
                 "resolved_at": drow["resolved_at"],
                 "created_at": drow["created_at"],
@@ -864,6 +1160,7 @@ class ClaimRevService:
             with write_tx(conn):
                 tid = resolve_task_id(conn, task_id)
                 task_rev = int(conn.execute("SELECT current_revision FROM tasks WHERE id = ?", (tid,)).fetchone()[0])
+                policy = self._load_task_policy(conn, tid)
                 if shock_artifact_id:
                     if not conn.execute(
                         "SELECT id FROM artifacts WHERE id = ? AND task_id = ?", (shock_artifact_id, tid)
@@ -873,6 +1170,7 @@ class ClaimRevService:
                 options_snapshot: dict[str, dict[str, Any]] = {}
                 all_target_cids: list[str] = []
                 combined_scope_diffs: dict[str, dict[str, Any]] = {}
+                autonomous_scope_diffs: dict[str, dict[str, Any]] = {}
 
                 if decision_options is not None:
                     if not isinstance(decision_options, list) or len(decision_options) < 2:
@@ -885,28 +1183,35 @@ class ClaimRevService:
                             raise ValidationError("Each decision option requires option_id and label")
                         if oid in options_snapshot:
                             raise ValidationError(f"Duplicate option_id {oid!r}")
-                        opt_changes, opt_sdiffs = validate_change_list(conn, tid, opt.get("changes", []))
+                        opt_changes, opt_sdiffs = validate_change_list(conn, tid, opt.get("changes", []), policy=policy)
+                        check_claim_object_boundaries(policy, opt_changes)
+                        prot_sdiffs, auto_sdiffs = split_scope_diffs(policy, opt_sdiffs)
                         options_snapshot[oid] = {
                             "option_id": oid, "label": label, "description": desc,
-                            "changes": opt_changes, "scope_diffs": opt_sdiffs,
+                            "changes": opt_changes, "scope_diffs": prot_sdiffs,
                         }
                         for c in opt_changes:
                             if c["claim_id"] not in all_target_cids:
                                 all_target_cids.append(c["claim_id"])
-                        combined_scope_diffs.update(opt_sdiffs)
+                        combined_scope_diffs.update(prot_sdiffs)
+                        autonomous_scope_diffs.update(auto_sdiffs)
                     requires_decision = True
                     reason_code = "UNAPPROVED_SCOPE_SHIFT" if combined_scope_diffs else "OBJECTIVE_FORK"
                 else:
-                    validated_changes, scope_diffs = validate_change_list(conn, tid, changes)
+                    validated_changes, scope_diffs = validate_change_list(conn, tid, changes, policy=policy)
+                    check_claim_object_boundaries(policy, validated_changes)
+                    protected_scope_diffs, auto_sdiffs = split_scope_diffs(policy, scope_diffs)
                     all_target_cids = [c["claim_id"] for c in validated_changes]
-                    combined_scope_diffs = scope_diffs
-                    if scope_diffs:
+                    combined_scope_diffs = protected_scope_diffs
+                    autonomous_scope_diffs = auto_sdiffs
+                    if protected_scope_diffs:
                         requires_decision = True
                         reason_code = "UNAPPROVED_SCOPE_SHIFT"
                         keep_changes = []
                         for c in validated_changes:
                             cur_row = get_latest_claim_row(conn, tid, c["claim_id"])
                             assert cur_row is not None
+                            cur_keys = set(cur_row.keys())
                             keep_changes.append(
                                 {
                                     "claim_id": c["claim_id"],
@@ -923,7 +1228,15 @@ class ClaimRevService:
                                     "evidence_links": get_claim_links(conn, tid, c["claim_id"], int(cur_row["version"])),
                                     "data_series_ids": json.loads(cur_row["data_series_ids_json"]),
                                     "depends_on_claims": json.loads(cur_row["depends_on_claims_json"]),
+                                    "claim_role": str(cur_row["claim_role"] if "claim_role" in cur_keys and cur_row["claim_role"] else "detail"),
+                                    "shared_params": json.loads(cur_row["shared_params_json"] or "[]") if "shared_params_json" in cur_keys else [],
+                                    "invariants": json.loads(cur_row["invariants_json"] or "[]") if "invariants_json" in cur_keys else [],
                                     "reopen_conditions": cur_row["reopen_conditions"],
+                                    "falsification_criteria": (
+                                        cur_row["falsification_criteria"]
+                                        if "falsification_criteria" in cur_keys
+                                        else None
+                                    ),
                                 }
                             )
                         options_snapshot["keep_baseline_scope"] = {
@@ -938,7 +1251,7 @@ class ClaimRevService:
                             "label": "采纳新默认口径并更新正式报告",
                             "description": "同意更改正式报告默认口径，并按新口径对应的重算指标与新表述发布新版报告。",
                             "changes": validated_changes,
-                            "scope_diffs": scope_diffs,
+                            "scope_diffs": protected_scope_diffs,
                         }
                     else:
                         requires_decision = False
@@ -1043,6 +1356,7 @@ class ClaimRevService:
             "decision_id": decision_id,
             "reason_code": reason_code or None,
             "scope_diffs": combined_scope_diffs,
+            "autonomous_scope_diffs": autonomous_scope_diffs,
             "options": public_options,
             "read_claim_versions": read_claim_versions,
             "read_data_batches": read_data_batches,
@@ -1065,14 +1379,16 @@ class ClaimRevService:
         resolved_by: str = "human-cli",
         auto_commit: bool = True,
         simulate_export_crash: bool = False,
+        signing_private_key_pem: str | None = None,
     ) -> dict[str, Any]:
-        """Human-only out-of-band approval (CLI or token-protected local web UI; NEVER exposed via MCP)."""
+        """Human-only out-of-band approval (CLI, gate daemon, or local web UI; NEVER exposed via MCP)."""
         now = utc_now_iso()
         conn = self._connect()
         proposal_id_to_commit: str | None = None
         replay_result: dict[str, Any] | None = None
         stale_to_raise: list[dict[str, Any]] | None = None
         pid_for_err = ""
+        resolved_key_id: str | None = None
 
         try:
             with write_tx(conn):
@@ -1085,6 +1401,8 @@ class ClaimRevService:
                 prow = conn.execute("SELECT * FROM proposals WHERE id = ?", (pid,)).fetchone()
                 assert prow is not None
                 task_rev = int(conn.execute("SELECT current_revision FROM tasks WHERE id = ?", (tid,)).fetchone()[0])
+                policy = self._load_task_policy(conn, tid)
+                seal_required, expected_pubkey_pem = self._effective_approval_pubkey(policy)
 
                 if idempotency_key is not None:
                     other = conn.execute(
@@ -1106,6 +1424,7 @@ class ClaimRevService:
                         )
                     if auto_commit:
                         proposal_id_to_commit = pid
+                        resolved_key_id = drow["approval_key_id"] if "approval_key_id" in drow.keys() else None
                         replay_result = {
                             "idempotent_replay": True, "decision_id": decision_id,
                             "proposal_id": pid, "status": "RESOLVED", "selected_option": prev_opt,
@@ -1133,13 +1452,47 @@ class ClaimRevService:
                         self._mark_superseded(conn, tid, pid, decision_id, stale_reasons, task_rev, now)
                         stale_to_raise = stale_reasons
                     else:
+                        sig_b64: str | None = None
+                        key_id: str | None = None
+                        if seal_required and not signing_private_key_pem:
+                            raise ApprovalSignatureError(
+                                f"Task {tid!r} requires a cryptographic human approval seal; "
+                                "provide the human Ed25519 private key via `claimrev approve --key ...` or `claimrev gate --key ...`.",
+                                details={"task_id": tid, "decision_id": decision_id, "reason": "MISSING_SIGNING_KEY"},
+                            )
+                        if signing_private_key_pem:
+                            sig_b64, key_id = sign_approval(
+                                signing_private_key_pem,
+                                task_id=tid,
+                                decision_id=decision_id,
+                                proposal_id=pid,
+                                snapshot_sha256=str(prow["snapshot_sha256"]),
+                                selected_option=selected_option,
+                                resolved_by=resolved_by,
+                            )
+                            if expected_pubkey_pem and not verify_approval(
+                                expected_pubkey_pem,
+                                sig_b64,
+                                task_id=tid,
+                                decision_id=decision_id,
+                                proposal_id=pid,
+                                snapshot_sha256=str(prow["snapshot_sha256"]),
+                                selected_option=selected_option,
+                                resolved_by=resolved_by,
+                            ):
+                                raise ApprovalSignatureError(
+                                    "Provided private key does not match the store's pinned approval public key",
+                                    details={"task_id": tid, "decision_id": decision_id, "key_id": key_id},
+                                )
+
                         conn.execute(
                             """
                             UPDATE decisions
-                            SET status = 'RESOLVED', selected_option = ?, idempotency_key = ?, resolved_by = ?, resolved_at = ?
+                            SET status = 'RESOLVED', selected_option = ?, idempotency_key = ?,
+                                resolved_by = ?, resolved_at = ?, approval_signature = ?, approval_key_id = ?
                             WHERE id = ?
                             """,
-                            (selected_option, idempotency_key, resolved_by, now, decision_id),
+                            (selected_option, idempotency_key, resolved_by, now, sig_b64, key_id, decision_id),
                         )
                         recompute_task_status(conn, tid, now)
                         append_event(
@@ -1147,16 +1500,18 @@ class ClaimRevService:
                             {
                                 "decision_id": decision_id, "proposal_id": pid,
                                 "selected_option": selected_option, "idempotency_key": idempotency_key,
-                                "resolved_by": resolved_by,
+                                "resolved_by": resolved_by, "approval_key_id": key_id,
                             },
                             created_at=now,
                         )
                         if auto_commit:
                             proposal_id_to_commit = pid
+                            resolved_key_id = key_id
                         else:
                             replay_result = {
                                 "idempotent_replay": False, "decision_id": decision_id, "proposal_id": pid,
                                 "status": "RESOLVED", "selected_option": selected_option, "committed_revision": None,
+                                "approval_key_id": key_id,
                             }
 
             if stale_to_raise:
@@ -1179,6 +1534,7 @@ class ClaimRevService:
                 "proposal_id": proposal_id_to_commit,
                 "status": "RESOLVED",
                 "selected_option": selected_option,
+                "approval_key_id": resolved_key_id,
                 "committed_revision": commit_res["revision"],
                 "commit_result": commit_res,
             }
@@ -1255,6 +1611,8 @@ class ClaimRevService:
         chosen_option = "default"
         stale_to_raise: list[dict[str, Any]] | None = None
         dec_id_for_err: str | None = None
+        touched_locations: set[str] = set()
+        touched_coupled_surface = False
 
         try:
             with write_tx(conn):
@@ -1286,6 +1644,43 @@ class ClaimRevService:
                             stale_to_raise = json.loads(drow["stale_reason_json"] or "[]")
                         else:
                             chosen_option = str(drow["selected_option"])
+                            # Verify frozen proposal snapshot integrity against snapshot_sha256
+                            recomputed_sha = sha256_json({
+                                "task_id": tid,
+                                "options_snapshot": json.loads(prow["options_snapshot_json"]),
+                                "read_claim_versions": json.loads(prow["read_claim_versions_json"]),
+                                "read_data_batches": json.loads(prow["read_data_batches_json"]),
+                                "scope_diffs": json.loads(prow["scope_diffs_json"]),
+                            })
+                            if recomputed_sha != str(prow["snapshot_sha256"]):
+                                raise ApprovalSignatureError(
+                                    f"Proposal {proposal_id!r} snapshot integrity check failed (possible SQLite tampering)",
+                                    details={"proposal_id": proposal_id, "decision_id": dec_id_for_err, "reason": "SNAPSHOT_TAMPERED"},
+                                )
+                            # Cryptographic human approval verification (defends against same-UID SQLite tampering)
+                            policy = self._load_task_policy(conn, tid)
+                            seal_required, pubkey_pem = self._effective_approval_pubkey(policy)
+                            if seal_required:
+                                sig_b64 = drow["approval_signature"] if "approval_signature" in drow.keys() else None
+                                if not pubkey_pem or not sig_b64 or not verify_approval(
+                                    pubkey_pem,
+                                    str(sig_b64),
+                                    task_id=tid,
+                                    decision_id=str(drow["id"]),
+                                    proposal_id=proposal_id,
+                                    snapshot_sha256=str(prow["snapshot_sha256"]),
+                                    selected_option=chosen_option,
+                                    resolved_by=str(drow["resolved_by"] or ""),
+                                ):
+                                    raise ApprovalSignatureError(
+                                        f"Decision {dec_id_for_err!r} failed Ed25519 human approval signature verification "
+                                        "(missing, forged, or tampered approval record).",
+                                        details={
+                                            "proposal_id": proposal_id,
+                                            "decision_id": dec_id_for_err,
+                                            "reason": "INVALID_OR_MISSING_SIGNATURE",
+                                        },
+                                    )
 
                     if stale_to_raise is None:
                         stale_reasons = check_freshness(
@@ -1306,28 +1701,58 @@ class ClaimRevService:
                             new_rev = task_rev + 1
                             changed_claims = []
                             shock_aid = prow["shock_artifact_id"]
+                            touched_locations: set[str] = set()
+                            touched_coupled_surface = False
 
                             for ch in frozen_changes:
                                 cid = ch["claim_id"]
                                 cur_row = get_latest_claim_row(conn, tid, cid)
                                 assert cur_row is not None
                                 next_ver = int(cur_row["version"]) + 1
+                                cur_keys = set(cur_row.keys())
+                                ch_location = ch.get("location", str(cur_row["location"] or ""))
+                                ch_role = ch.get(
+                                    "claim_role",
+                                    str(cur_row["claim_role"] if "claim_role" in cur_keys and cur_row["claim_role"] else "detail"),
+                                )
+                                ch_shared = ch.get(
+                                    "shared_params",
+                                    json.loads(cur_row["shared_params_json"] or "[]") if "shared_params_json" in cur_keys else [],
+                                )
+                                ch_invariants = ch.get(
+                                    "invariants",
+                                    json.loads(cur_row["invariants_json"] or "[]") if "invariants_json" in cur_keys else [],
+                                )
+                                if ch_location:
+                                    touched_locations.add(str(ch_location))
+                                if ch_shared or ch_role == "summary":
+                                    touched_coupled_surface = True
 
                                 conn.execute(
                                     """
                                     INSERT INTO claims (
                                         task_id, claim_id, version, task_revision, status, action_taken,
                                         location, statement, rationale, scope_json, bound_metrics_json,
-                                        data_series_ids_json, depends_on_claims_json, reopen_conditions, created_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        data_series_ids_json, depends_on_claims_json, claim_role,
+                                        shared_params_json, invariants_json, reopen_conditions,
+                                        falsification_criteria, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                     """,
                                     (
                                         tid, cid, next_ver, new_rev, ch["status"], ch["action"],
-                                        ch.get("location", str(cur_row["location"] or "")),
+                                        ch_location,
                                         ch["statement"], ch["rationale"],
                                         canonical_json(ch["scope"]), canonical_json(ch["bound_metrics"]),
                                         canonical_json(ch["data_series_ids"]), canonical_json(ch["depends_on_claims"]),
-                                        ch.get("reopen_conditions"), now,
+                                        ch_role, canonical_json(ch_shared), canonical_json(ch_invariants),
+                                        ch.get("reopen_conditions"),
+                                        ch.get(
+                                            "falsification_criteria",
+                                            cur_row["falsification_criteria"]
+                                            if "falsification_criteria" in cur_keys
+                                            else None,
+                                        ),
+                                        now,
                                     ),
                                 )
                                 for lk in ch["evidence_links"]:
@@ -1418,11 +1843,36 @@ class ClaimRevService:
             )
 
         exports = self._export_revision(tid, new_rev)
-        return {
+        audit_recommended = (new_rev >= 3) or (len(touched_locations) >= 2) or touched_coupled_surface
+        commit_out: dict[str, Any] = {
             "idempotent_replay": False, "task_id": tid, "proposal_id": proposal_id,
             "revision": new_rev, "committed_option": chosen_option,
             "exports": exports, "diff_summary": self._get_revision_diff_summary(tid, new_rev),
+            "cross_section_audit_recommended": audit_recommended,
         }
+        if audit_recommended:
+            commit_out["audit_hint"] = (
+                f"Multi-round or cross-section revision detected; consider exporting a clean-slate audit bundle via: "
+                f"claimrev --store {self.store_dir} audit-pack --task-id {tid}"
+            )
+        return commit_out
+
+    def export_audit_pack(
+        self,
+        *,
+        task_id: str | None = None,
+        manuscript_path: str | Path | None = None,
+        include_code_identifiers: bool = False,
+        output_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Export a zero-history, code-blind cross-section audit bundle for a fresh reviewer."""
+        return build_audit_pack(
+            self,
+            task_id=task_id,
+            manuscript_path=manuscript_path,
+            include_code_identifiers=include_code_identifiers,
+            output_path=output_path,
+        )
 
     # ------------------------------------------------------------------
     # Deterministic Export & Crash Recovery

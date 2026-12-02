@@ -1,0 +1,74 @@
+{
+  "task_id": "paper_rebuttal_demo",
+  "title": "Post-Draft Paper Rebuttal & Revision Ledger (Zero-Plugin)",
+  "description": "Baton-pass template for revising paper claims under reviewer critiques and newly run ablation batches after 0->1 drafting (e.g. ARIS / ARS-Codex / Codex).",
+  "initial_summary": "Import Revision 1 paper claims verified from initial 5-seed benchmark results.",
+  "policy": {
+    "mutable_scope_keys": [
+      "notes.*"
+    ]
+  },
+  "data_series": [
+    {
+      "series_id": "benchmark_csv",
+      "file": "data/benchmark_results_v1.csv",
+      "vintage_tag": "submission-v1",
+      "release_key": "submission-v1",
+      "description": "Primary 5-seed evaluation results table"
+    }
+  ],
+  "baseline_diagnostics": [
+    {
+      "id": "paper_baseline",
+      "series_id": "benchmark_csv",
+      "title": "Verify submission-v1 accuracy gain and latency overhead",
+      "script_file": "scripts/compute_paper_metrics.py"
+    }
+  ],
+  "claims": [
+    {
+      "claim_id": "P1",
+      "location": "Section 4.1 / Table 1",
+      "statement": "Our method improves accuracy by +4.20 percentage points over the baseline across 5 random seeds on bench_a.",
+      "rationale": "Verified across all 5 seeds on bench_a (mean paired gain +4.20 pp).",
+      "falsification_criteria": "Narrow or revise if mean paired gain drops below +2.0 pp or fails to generalize when additional evaluation benchmarks are added.",
+      "scope": {
+        "datasets": ["bench_a"],
+        "seeds": 5,
+        "gain_threshold_pp": 2.0,
+        "notes": {
+          "rebuttal_round": 0
+        }
+      },
+      "data_series_ids": ["benchmark_csv"],
+      "metric_bindings": [
+        {
+          "diagnostic_id": "paper_baseline",
+          "metric_key": "mean_acc_gain_pp",
+          "expected_stat_meaning": "mean_paired_difference",
+          "expected_unit": "pp"
+        }
+      ]
+    },
+    {
+      "claim_id": "P2",
+      "location": "Section 4.2 / Efficiency Analysis",
+      "statement": "Inference latency overhead stays under 5% (+3.66% mean overhead) relative to the baseline.",
+      "rationale": "Measured across 5 seeds on bench_a: mean latency overhead is +3.66%, well below the 5% budget.",
+      "falsification_criteria": "Revise or refute if mean relative latency overhead exceeds 5.0%.",
+      "scope": {
+        "latency_budget_pct": 5.0,
+        "hardware": "single_gpu"
+      },
+      "data_series_ids": ["benchmark_csv"],
+      "metric_bindings": [
+        {
+          "diagnostic_id": "paper_baseline",
+          "metric_key": "mean_latency_overhead_pct",
+          "expected_stat_meaning": "mean_relative_overhead_percent",
+          "expected_unit": "pct"
+        }
+      ]
+    }
+  ]
+}

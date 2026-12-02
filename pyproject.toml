@@ -4,19 +4,54 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claimrev"
-version = "0.2.0"
-description = "Evidence-grounded claim revision ledger, MCP plugin, and human decision surface for analytical agents"
+version = "0.3.0"
+description = "Evidence-grounded claim revision ledger, MCP server, and out-of-band human decision surface for analytical & research agents"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
+authors = [
+    {name = "NianSi-AI"},
+]
+keywords = [
+    "mcp",
+    "ai-agents",
+    "scientific-research",
+    "claim-verification",
+    "anti-sycophancy",
+    "human-in-the-loop",
+    "claude-code",
+    "codex",
+    "deepseek-harness",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries",
+]
 dependencies = [
+    "cryptography>=42.0.0",
     "mcp>=1.0.0",
     "numpy>=1.26.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/NianSi-AI/claimrev"
+Repository = "https://github.com/NianSi-AI/claimrev"
+Issues = "https://github.com/NianSi-AI/claimrev/issues"
+Changelog = "https://github.com/NianSi-AI/claimrev/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
 ]
 
 [project.scripts]
@@ -25,6 +60,10 @@ claimrev-mcp = "claimrev.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"claimrev.examples.lrd_width" = ["data/*.json"]
+"claimrev.examples.alfred_payems" = ["data/*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

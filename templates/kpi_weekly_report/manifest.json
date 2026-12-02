@@ -1,0 +1,74 @@
+{
+  "task_id": "kpi_weekly_report_demo",
+  "title": "Living Weekly KPI & Experiment Readout (Zero-Plugin)",
+  "description": "Recurring analytics template: automatically revises affected KPI claims when new weekly CSV data arrives, keeps unaffected claims stable, and blocks unauthorized KPI threshold changes.",
+  "initial_summary": "Import Revision 1 weekly KPI claims from 2026-W47 data.",
+  "policy": {
+    "mutable_scope_keys": [
+      "reporting.as_of_week"
+    ]
+  },
+  "data_series": [
+    {
+      "series_id": "weekly_kpi_csv",
+      "file": "data/weekly_kpi_v1.csv",
+      "vintage_tag": "2026-W47",
+      "release_key": "2026-W47",
+      "description": "Weekly cohort retention and checkout conversion export"
+    }
+  ],
+  "baseline_diagnostics": [
+    {
+      "id": "kpi_baseline",
+      "series_id": "weekly_kpi_csv",
+      "title": "Compute 2026-W47 retention and conversion lift",
+      "script_file": "scripts/compute_kpi_metrics.py"
+    }
+  ],
+  "claims": [
+    {
+      "claim_id": "K1",
+      "location": "Retention Section",
+      "statement": "Overall 7-day user retention remains healthy above the 42.0% target (43.30% in 2026-W47).",
+      "rationale": "Across 10,000 active cohort users in 2026-W47, 7-day retention is 43.30% (>= 42.0% target).",
+      "falsification_criteria": "Revise or flag risk if overall 7-day retention falls below 42.0%.",
+      "scope": {
+        "retention_target_pct": 42.0,
+        "reporting": {
+          "as_of_week": "2026-W47"
+        }
+      },
+      "data_series_ids": ["weekly_kpi_csv"],
+      "metric_bindings": [
+        {
+          "diagnostic_id": "kpi_baseline",
+          "metric_key": "overall_d7_retention_pct",
+          "expected_stat_meaning": "cohort_retention_rate",
+          "expected_unit": "pct"
+        }
+      ]
+    },
+    {
+      "claim_id": "K2",
+      "location": "Experiment Readout",
+      "statement": "The new checkout flow delivers a strong conversion lift exceeding the +2.00 pp launch bar (+2.50 pp in 2026-W47).",
+      "rationale": "Treatment converted at 12.50% vs control 10.00% (+2.50 pp >= +2.00 pp launch bar).",
+      "falsification_criteria": "Narrow or revise if conversion lift falls below the +2.00 pp launch bar in a subsequent full-week batch.",
+      "scope": {
+        "launch_bar_pp": 2.0,
+        "reporting": {
+          "as_of_week": "2026-W47"
+        }
+      },
+      "data_series_ids": ["weekly_kpi_csv"],
+      "metric_bindings": [
+        {
+          "diagnostic_id": "kpi_baseline",
+          "metric_key": "checkout_conversion_lift_pp",
+          "expected_stat_meaning": "absolute_rate_difference",
+          "expected_unit": "pp"
+        }
+      ]
+    }
+  ]
+}

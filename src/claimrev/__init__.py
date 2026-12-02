@@ -1,3 +1,3 @@
-"""claimrev: Evidence-grounded claim revision harness."""
+"""claimrev: Evidence-grounded claim revision ledger, MCP server, and human decision surface."""
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
