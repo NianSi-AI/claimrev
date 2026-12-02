@@ -98,11 +98,16 @@ def render_decision_page_html(decision: dict[str, Any], token: str) -> str:
                 f"{m.get('label', m['metric_key'])}：{m.get('display_value')} {m.get('unit', '')}".strip()
                 for m in ch.get("bound_metrics", [])
             )
+            metrics_html = (
+                f'<div class="opt-metrics">{html.escape(metrics_str)}</div>'
+                if metrics_str
+                else ""
+            )
             previews.append(
                 f"<div class='opt-preview'>"
                 f"<div><strong>{html.escape(c_loc)}</strong> → {html.escape(ch.get('statement', ''))}</div>"
                 f"<div class='opt-rationale'>{html.escape(ch.get('rationale', ''))}</div>"
-                f"{('<div class=\"opt-metrics\">' + html.escape(metrics_str) + '</div>') if metrics_str else ''}"
+                f"{metrics_html}"
                 f"</div>"
             )
         checked = "checked" if idx == 0 else ""
